@@ -1,0 +1,210 @@
+name: Facebook API Stable Full
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  schedule:
+    - cron: "50 */5 * * *"
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 18
+
+      - name: Init Node
+        run: |
+          npm init -y
+          npm install express puppeteer
+
+      - name: Create server.js
+        run: |
+          cat > server.js << 'EOF'
+          const express = require("express");
+          const puppeteer = require("puppeteer");
+
+          const app = express();
+          app.use(express.json());
+
+          app.post("/api", async (req, res) => {
+            const { url } = req.body;
+            if (!url) return res.status(400).json({ error: "Thiếu url" });
+
+            let browser;
+
+            try {
+              browser = await puppeteer.launch({
+                headless: "new",
+                args: ["--no-sandbox", "--disable-setuid-sandbox"],
+              });
+
+              const page = await browser.newPage();
+
+              // Chặn resource nặng
+              await page.setRequestInterception(true);
+              page.on("request", (req) => {
+                const type = req.resourceType();
+                if (["image", "stylesheet", "font", "media"].includes(type)) {
+                  req.abort();
+                } else {
+                  req.continue();
+                }
+              });
+
+              // Set UserAgent
+              await page.setUserAgent(
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120 Safari/537.36"
+              );
+
+              await page.goto(url, { waitUntil: "domcontentloaded", timeout: 20000 });
+
+              await page.waitForSelector('div[role="article"]', {
+                timeout: 5000
+              }).catch(() => {});
+
+              // Click "xem thêm"
+              await page.evaluate(() => {
+                document.querySelectorAll('div[role="button"]').forEach(btn => {
+                  const text = btn.innerText?.toLowerCase() || "";
+                  if (text.includes("xem thêm") || text.includes("see more")) {
+                    btn.click();
+                  }
+                });
+              });
+
+              await new Promise(r => setTimeout(r, 800));
+
+              const data = await page.evaluate(() => {
+
+                let postId = null;
+
+                const meta = document.querySelector('meta[property="og:url"]');
+                if (meta?.content) {
+                  const m = meta.content.match(/(\d{8,})/);
+                  if (m) postId = m[1];
+                }
+
+                if (!postId) {
+                  const m = location.href.match(/(\d{8,})/);
+                  if (m) postId = m[1];
+                }
+
+                if (!postId) {
+                  const article = document.querySelector('div[role="article"]');
+                  if (article) {
+                    const dataFt = article.getAttribute("data-ft");
+                    if (dataFt) {
+                      const m = dataFt.match(/"top_level_post_id":"(\d+)"/);
+                      if (m) postId = m[1];
+                    }
+                  }
+                }
+
+                if (!postId) {
+                  const scripts = Array.from(document.querySelectorAll("script"));
+                  for (let s of scripts) {
+                    const m = s.innerText.match(/"post_id":"(\d+)"/);
+                    if (m) {
+                      postId = m[1];
+                      break;
+                    }
+                  }
+                }
+
+                const article = document.querySelector('div[role="article"]');
+                let content = "Không tìm thấy nội dung";
+
+                if (article) {
+                  const texts = Array.from(
+                    article.querySelectorAll('div[dir="auto"], span[dir="auto"]')
+                  )
+                    .map(el => el.innerText.trim())
+                    .filter(t => t.length > 10);
+
+                  if (texts.length) content = texts.join("\n");
+                }
+
+                const images = [...new Set(
+                  Array.from(document.images)
+                    .map(i => i.src)
+                    .filter(src => src.includes("scontent"))
+                )];
+
+                return {
+                  postId,
+                  content,
+                  totalImages: images.length,
+                  images,
+                };
+              });
+
+              await browser.close();
+              res.json({ success: true, data });
+
+            } catch (err) {
+              if (browser) await browser.close();
+              res.status(500).json({ success: false, error: err.message });
+            }
+          });
+
+          app.listen(3000, () => {
+            console.log("API chạy tại http://localhost:3000");
+          });
+          EOF
+
+      - name: Install Cloudflared
+        run: |
+          wget -q https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64.deb
+          sudo dpkg -i cloudflared-linux-amd64.deb
+
+      - name: Auto Loop
+        run: |
+          while true
+          do
+            echo "=== START NODE ==="
+            node server.js &
+            NODE_PID=$!
+            sleep 5
+
+            echo "=== START TUNNEL ==="
+            cloudflared tunnel --url http://localhost:3000 > tunnel.log 2>&1 &
+            TUNNEL_PID=$!
+            sleep 10
+
+            URL=$(grep -o 'https://[-a-zA-Z0-9]*\.trycloudflare.com' tunnel.log | head -n 1)
+            echo "Public URL: $URL"
+
+            if [ ! -z "$URL" ]; then
+              echo "=== SEND LINK VIA CURL ==="
+
+              sudo apt-get update -y
+              sudo apt-get install -y jq
+
+              curl -s -X POST \
+                -d "content=$(printf '%s' "$URL" | jq -sRr @uri)" \
+                http://103.77.241.42/\~arownw5zclh/FacebookApi/linkFb.php
+
+              echo "Link sent: $URL"
+            fi
+
+            echo "=== MONITORING ==="
+            while kill -0 $NODE_PID 2>/dev/null && kill -0 $TUNNEL_PID 2>/dev/null
+            do
+              sleep 5
+            done
+
+            echo "Process died. Restarting..."
+            kill $NODE_PID 2>/dev/null
+            kill $TUNNEL_PID 2>/dev/null
+            sleep 3
+          done
